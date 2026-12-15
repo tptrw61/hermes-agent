@@ -157,6 +157,29 @@ def effortFor(reasoning_config: dict | None) -> str | None:
     return effort if isinstance(effort, str) and effort else None
 
 
+ACTIVE = "active"           # the pseudo model: whichever chat model saged has on the GPUs now (as sagent's "active" mode)
+FOLLOW_FILL = 0.9           # it will not move to a model whose window the conversation already fills this far
+
+
+def activeOf(models: list[dict], stayWith: str | None = None, tokens: int = 0) -> dict | None:
+    """The model "active" means for a request: the one on the GPUs, else saged's default, so no swap is asked of
+    saged. It does not move to a model whose context is too small for what the conversation already holds
+    (`tokens`, an estimate): it stays with `stayWith`, the model it last used, if that is still served."""
+    if not models:
+        return None
+    target = (next((m for m in models if m.get("loaded") is True), None)
+              or next((m for m in models if m.get("default") is True), None) or models[0])
+    width = int(target.get("context_length") or 0)
+    if stayWith and target.get("name") != stayWith and width and tokens >= width * FOLLOW_FILL:
+        return next((m for m in models if m.get("name") == stayWith), target)
+    return target
+
+
+def estimateTokens(messages: list[dict]) -> int:
+    """A deliberately generous guess (three characters a token) at what a conversation holds."""
+    return sum(len(json.dumps(m, default=str)) for m in messages) // 3
+
+
 SCALE = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
@@ -256,6 +279,7 @@ class SagedClient:
         self.is_closed = False
         self._open: set = set()
         self._efforts: dict[str, list[str] | None] = {}
+        self._followed: str | None = None            # the model "active" last meant
 
     def close(self) -> None:
         self.is_closed = True
@@ -264,6 +288,35 @@ class SagedClient:
                 response.close()
             except Exception:
                 pass
+
+    def _modelList(self) -> list[dict] | None:
+        """saged's model list, fresh (GET /sage/v1/models); None when it cannot be asked."""
+        import httpx
+        try:
+            r = httpx.get(self.base_url + "/models", headers=self._headers, timeout=CONNECT_TIMEOUT, verify=verifyFromEnv())
+            r.raise_for_status()
+            return r.json().get("models") or None
+        except Exception as e:
+            log.debug("saged model list failed: %s", e)
+            return None
+
+    def _resolve(self, model: str | None, messages: list[dict]) -> str | None:
+        """The model a request names. "active" is whichever saged has loaded (see activeOf), asked before every
+        request, so a conversation never makes saged swap models; anything else is as written."""
+        if model != ACTIVE:
+            return model
+        models = self._modelList()
+        chosen = activeOf(models or [], self._followed, estimateTokens(messages))
+        if chosen is None:
+            if self._followed:
+                return self._followed
+            raise SagedError("saged could not be asked which model is on its GPUs, so \"active\" has nothing to follow; "
+                             "name a model instead", status_code=503, code="unavailable")
+        name = chosen.get("name")
+        if name != self._followed:
+            log.info("saged: active model is %s%s", name, f" (was {self._followed})" if self._followed else "")
+        self._followed = name
+        return name
 
     def _supportedEfforts(self, model: str | None) -> list[str] | None:
         """The reasoning efforts saged lists for `model`, asked once per client. None: it checks nothing, or could
@@ -328,6 +381,7 @@ class SagedClient:
                 stream: bool = False, timeout: Any = None, max_tokens: int | None = None,
                 max_completion_tokens: int | None = None, reasoning_effort: str | None = None,
                 extra_body: dict | None = None, **_: Any) -> Any:
+        model = self._resolve(model, messages or [])
         session = sessionUuid((extra_body or {}).get("saged_session"))
         if reasoning_effort:
             reasoning_effort = fitEffort(reasoning_effort, self._supportedEfforts(model))
@@ -418,8 +472,9 @@ class SagedProfile(ProviderProfile):
             return None
 
     def fetch_models(self, *, api_key: str | None = None, base_url: str | None = None, timeout: float = 8.0):
+        """The served models, behind "active": the pseudo model that follows whichever one is on the GPUs."""
         models = self._models(api_key, base_url, timeout)
-        return [m["name"] for m in models] if models else None
+        return [ACTIVE, *(m["name"] for m in models)] if models else None
 
     _contexts: dict[str, int] = {}
     _contextsAt = 0.0
@@ -435,11 +490,14 @@ class SagedProfile(ProviderProfile):
             SagedProfile._contextsAt = time.monotonic()
             if listed:
                 SagedProfile._contexts = {m["name"]: int(m["context_length"]) for m in listed if m.get("context_length")}
+                if (now := activeOf(listed)) and now.get("context_length"):
+                    SagedProfile._contexts[ACTIVE] = int(now["context_length"])
         return SagedProfile._contexts.get(model)
 
     def live_context_length(self, model: str, *, api_key: str = "", base_url: str = "") -> int | None:
-        for m in self._models(api_key, base_url, 8.0) or []:
-            if m.get("name") == model and m.get("context_length"):
+        listed = self._models(api_key, base_url, 8.0) or []
+        for m in ([activeOf(listed)] if model == ACTIVE and listed else listed):
+            if m and (model == ACTIVE or m.get("name") == model) and m.get("context_length"):
                 return int(m["context_length"])
         return None
 
