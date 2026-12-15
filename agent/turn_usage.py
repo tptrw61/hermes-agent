@@ -257,7 +257,11 @@ def record_response_usage(
     with suppress(Exception):
         hist = getattr(agent, "_api_latency_history", None)
         if hist is not None:
-            hist.append(float(api_duration))
+            # Time a provider says the request spent waiting in its own line (a shared GPU host's queue, a model
+            # load) is not decode time: left in, it drags the status bar's tokens/second and latency down.
+            waited = getattr(response.usage, "provider_queue_seconds", 0)
+            waited = float(waited) if isinstance(waited, (int, float)) and not isinstance(waited, bool) else 0.0
+            hist.append(float(api_duration) - waited if 0.0 < waited < float(api_duration) else float(api_duration))
         ohist = getattr(agent, "_api_output_history", None)
         if ohist is not None:
             ohist.append(int(canonical_usage.output_tokens or 0))
