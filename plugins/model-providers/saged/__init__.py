@@ -21,6 +21,9 @@ Configuration - environment (or ~/.hermes/.env):
                     (saged serves it at GET /ca-cert).
   SAGED_NICE        -20..19, saged's queue priority for requests from this Hermes (default 0; saged clamps it to
                     the key's own). A higher number goes later; give a background agent 10 so people's chats go first.
+  SAGED_BACKGROUND_NICE  0..19, added to the nice of a long call Hermes makes for itself with no session (context
+                    compression, summaries): default 5, so the next turn of a conversation is served ahead of it. A
+                    short call (an approval verdict) keeps the ordinary nice. 0 turns this off.
 
 Select it with `hermes model` (saged), `--provider saged`, or `model.provider: saged` in config.yaml.
 
@@ -32,6 +35,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
+import threading
 import uuid
 from types import SimpleNamespace
 from typing import Any, Iterator
@@ -44,6 +49,10 @@ log = logging.getLogger("hermes.saged")
 SAGED_NAMESPACE = uuid.UUID("5a6ed0a1-0c8e-4f0b-9d3a-6b0f1b7c2a11")   # Hermes's session ids become UUIDs under it
 CONNECT_TIMEOUT = 10.0
 NICE_RANGE = (-20, 19)
+HEARTBEAT_SECONDS = 30.0             # an empty chunk this often while saged is silent (queued, loading, a long prefill)
+BACKGROUND_NICE = 5                  # added to a long background call's nice (compression); see isBackgroundCall
+QUICK_ANSWER_TOKENS = 64             # a call that asks for no more than this is a verdict, not a background job
+QUICK_PROMPT_TOKENS = 4000
 FINISH = {"stop": "stop", "tool_calls": "tool_calls", "length": "length"}
 IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
 
@@ -86,6 +95,27 @@ def niceFromEnv() -> int:
     except ValueError:
         log.warning("SAGED_NICE=%r is not a whole number; using 0", raw)
         return 0
+
+
+def backgroundNiceFromEnv() -> int:
+    """How much worse than its own nice a long background call is queued (SAGED_BACKGROUND_NICE, default 5; 0 = no
+    difference). saged serves one request at a time, so a context-compression call that generates for ten minutes
+    would otherwise hold up the next chat turn."""
+    raw = os.environ.get("SAGED_BACKGROUND_NICE", "").strip()
+    try:
+        return max(0, min(NICE_RANGE[1], int(raw))) if raw else BACKGROUND_NICE
+    except ValueError:
+        log.warning("SAGED_BACKGROUND_NICE=%r is not a whole number; using %d", raw, BACKGROUND_NICE)
+        return BACKGROUND_NICE
+
+
+def isBackgroundCall(session: Any, maxTokens: int | None, tokens: int) -> bool:
+    """A long call Hermes makes for itself rather than for the conversation: no session of its own (compression,
+    summaries, titles) and either no cap on its answer or a big prompt or answer. A short verdict such as the
+    approval check (16 tokens) is not one: a command waits on it, so it keeps the ordinary place in line."""
+    if session:
+        return False
+    return not maxTokens or maxTokens > QUICK_ANSWER_TOKENS or tokens > QUICK_PROMPT_TOKENS
 
 
 def verifyFromEnv() -> bool | str:
@@ -335,7 +365,7 @@ class SagedClient:
 
     # -- the request
 
-    def _payload(self, model, messages, tools, max_tokens, reasoning_effort, sessionId) -> dict:
+    def _payload(self, model, messages, tools, max_tokens, reasoning_effort, sessionId, nice: int | None = None) -> dict:
         payload: dict[str, Any] = {"session_id": sessionId, "model": model, "messages": wireMessages(messages)}
         if tools:
             payload["tools"] = tools
@@ -343,8 +373,9 @@ class SagedClient:
             payload["max_tokens"] = int(max_tokens)
         if reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort
-        if self.nice:
-            payload["nice"] = self.nice
+        nice = self.nice if nice is None else nice
+        if nice:
+            payload["nice"] = nice
         return payload
 
     def _events(self, payload: dict, timeout: Any) -> Iterator[dict]:
@@ -382,12 +413,50 @@ class SagedClient:
                 max_completion_tokens: int | None = None, reasoning_effort: str | None = None,
                 extra_body: dict | None = None, **_: Any) -> Any:
         model = self._resolve(model, messages or [])
-        session = sessionUuid((extra_body or {}).get("saged_session"))
+        named = (extra_body or {}).get("saged_session")
+        session = sessionUuid(named)
+        nice = self.nice
+        if isBackgroundCall(named, max_tokens or max_completion_tokens, estimateTokens(messages or [])):
+            nice = min(NICE_RANGE[1], self.nice + backgroundNiceFromEnv())
         if reasoning_effort:
             reasoning_effort = fitEffort(reasoning_effort, self._supportedEfforts(model))
-        payload = self._payload(model, messages or [], tools, max_tokens or max_completion_tokens, reasoning_effort, session)
+        payload = self._payload(model, messages or [], tools, max_tokens or max_completion_tokens, reasoning_effort, session, nice)
         events = self._chunks(payload, model, timeout)
         return events if stream else self._collect(events, model)
+
+    def _beats(self, payload: dict, timeout: Any) -> Iterator[dict | None]:
+        """`_events`, plus a None whenever HEARTBEAT_SECONDS pass with nothing from saged. A request waiting its turn
+        (one slot, so minutes) or prefilling a big prompt is silent, and Hermes kills a stream that sends it no chunk
+        for 900s. The reading is done on a thread so the beat can come while it is blocked."""
+        found: queue.Queue = queue.Queue()
+        stop = threading.Event()
+
+        def pump():
+            try:
+                for event in self._events(payload, timeout):
+                    if stop.is_set():
+                        return                                  # the consumer is gone; leaving closes the response
+                    found.put(("event", event))
+                found.put(("end", None))
+            except BaseException as e:                          # handed to the consumer, who raises it
+                found.put(("error", e))
+
+        threading.Thread(target=pump, daemon=True, name="saged-stream").start()
+        try:
+            while True:
+                try:
+                    kind, value = found.get(timeout=HEARTBEAT_SECONDS)
+                except queue.Empty:
+                    yield None
+                    continue
+                if kind == "event":
+                    yield value
+                elif kind == "error":
+                    raise value
+                else:
+                    return
+        finally:
+            stop.set()
 
     def _chunks(self, payload: dict, model: str | None, timeout: Any) -> Iterator[SimpleNamespace]:
         """saged's events as OpenAI stream chunks. Tool calls come whole in `done`, never as fragments, so they
@@ -396,7 +465,10 @@ class SagedClient:
         yield _chunk(model, _delta(role="assistant"))
         finished = False
         # Read to the end (`[DONE]`), not just to `done`: a client that hangs up before then is a cancellation to saged.
-        for event in self._events(payload, timeout):
+        for event in self._beats(payload, timeout):
+            if event is None:
+                yield _chunk(model)                  # still waiting: tells Hermes the stream is alive
+                continue
             kind = event.get("type")
             if kind == "thinking":
                 yield _chunk(model, _delta(reasoning_content=event.get("text", "")))

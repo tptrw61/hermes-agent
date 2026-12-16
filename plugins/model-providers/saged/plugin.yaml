@@ -1,5 +1,5 @@
 name: saged
 kind: model-provider
-version: 0.1.4
+version: 0.1.5
 description: saged (the sagent GPU host) over its own /sage/v1 API - queue position, session-keyed prompt cache, usage limits and energy
 author: sagent
